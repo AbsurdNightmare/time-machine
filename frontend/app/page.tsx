@@ -1,203 +1,163 @@
 'use client';
 
-import { useState, useCallback } from 'react';
-import ReactFlow, { Background, Controls, Node, Edge, MarkerType } from 'reactflow';
-import 'reactflow/dist/style.css';
-
-type TraceEvent = {
-  step_id: number;
-  node_name: string;
-  event_type: string;
-  content: string;
-  timestamp: number;
-};
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { listRuns, startDemoRun } from '@/lib/api';
+import type { Run } from '@/lib/types';
+import { StatusText } from '@/components/StatusText';
 
 export default function Home() {
-  const [input, setInput] = useState('');
-  const [isRunning, setIsRunning] = useState(false);
-  
-  const [allEvents, setAllEvents] = useState<TraceEvent[]>([]);
-  const [currentStep, setCurrentStep] = useState(0);
-  const [selectedEvent, setSelectedEvent] = useState<TraceEvent | null>(null);
+  const router = useRouter();
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [error, setError] = useState('');
+  const [starting, setStarting] = useState(false);
 
-  const [isForking, setIsForking] = useState(false);
-  const [forkContent, setForkContent] = useState('');
-
-  const visibleEvents = allEvents.slice(0, currentStep);
-  
-  const nodes: Node[] = visibleEvents.map((evt) => {
-    const isForkNode = evt.node_name.includes("(Forked)") || evt.node_name.includes("(Re-");
-    
-    return {
-      // 加上时间戳前缀，绝对防止 ID 重复
-      id: `node-${evt.timestamp}-${evt.node_name}`,
-      position: { 
-        x: evt.step_id * 250, 
-        // Fork 节点往右下角错开，避免和原节点重叠
-        y: isForkNode ? 350 : (evt.event_type === 'thought' ? 200 : 100) 
-      },
-      data: { 
-        label: (
-          <div className="text-center">
-            <div className="font-bold text-sm">{evt.node_name}</div>
-            <div className="text-xs text-gray-500">{evt.event_type}</div>
-          </div>
-        ),
-        event: evt 
-      },
-      style: {
-        background: isForkNode ? '#fdf4ff' : (evt.event_type === 'action' ? '#e0f2fe' : '#ffffff'),
-        border: isForkNode ? '2px solid #d946ef' : (evt.event_type === 'action' ? '2px solid #38bdf8' : '1px solid #e5e7eb'),
-        borderRadius: '8px',
-        width: 150,
-        boxShadow: isForkNode ? '0 4px 6px -1px rgba(217, 70, 239, 0.2)' : 'none',
-      }
-    };
-  });
-
-  const edges: Edge[] = visibleEvents.slice(1).map((evt, index) => {
-    const prevEvt = visibleEvents[index];
-    const isFork = evt.node_name.includes("(Forked)");
-    return {
-      id: `edge-${prevEvt.timestamp}-${evt.timestamp}`,
-      source: `node-${prevEvt.timestamp}-${prevEvt.node_name}`,
-      target: `node-${evt.timestamp}-${evt.node_name}`,
-      animated: index === visibleEvents.length - 2,
-      markerEnd: { type: MarkerType.ArrowClosed },
-      style: { stroke: isFork ? '#d946ef' : '#b1b1b7' }
-    };
-  });
-
-  const onNodeClick = useCallback((event: React.MouseEvent, node: Node) => {
-    setSelectedEvent(node.data.event);
-    setForkContent(node.data.event.content); 
-  }, []);
-
-  const runAgent = async () => {
-    if (!input.trim() || isRunning) return;
-    setIsRunning(true); setAllEvents([]); setCurrentStep(0); setSelectedEvent(null);
-
+  const refresh = async () => {
     try {
-      const response = await fetch('http://localhost:8888/api/run', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: input }),
-      });
-      await processStream(response);
-    } catch (err) { console.error(err); } finally { setIsRunning(false); }
-  };
-
-  const handleFork = async () => {
-    if (!selectedEvent || isForking) return;
-    setIsForking(true);
-    
-    const forkStep = selectedEvent.step_id;
-    // 截断当前画布
-    setAllEvents(allEvents.slice(0, forkStep));
-    setCurrentStep(forkStep);
-
-    try {
-      const response = await fetch('http://localhost:8888/api/fork', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, 
-        body: JSON.stringify({ fork_from_step: forkStep, new_content: forkContent })
-      });
-      await processStream(response);
-    } catch (err) { console.error(err); } finally { setIsForking(false); }
-  };
-
-  const processStream = async (response: Response) => {
-    if (!response.body) return;
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-
-      for (const part of parts) {
-        if (part.startsWith('data: ')) {
-          const dataStr = part.replace('data: ', '');
-          if (!dataStr) continue;
-          const parsed = JSON.parse(dataStr);
-          if (parsed.type === 'init') continue;
-
-          setAllEvents(prev => {
-            const newEvents = [...prev, parsed];
-            setTimeout(() => setCurrentStep(newEvents.length), 0);
-            return newEvents;
-          });
-        }
-      }
+      setRuns(await listRuns());
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
+  useEffect(() => {
+    let alive = true;
+    listRuns()
+      .then((r) => {
+        if (alive) {
+          setRuns(r);
+          setError('');
+        }
+      })
+      .catch((e) => {
+        if (alive) setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const startDemo = async () => {
+    setStarting(true);
+    setError('');
+    try {
+      const run = await startDemoRun();
+      router.push(`/runs/${run.id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const demoEnabled = process.env.NEXT_PUBLIC_TM_DEMO === '1';
+
   return (
-    <div className="flex h-screen w-screen bg-gray-50">
-      <div className="w-96 bg-white border-r p-6 flex flex-col gap-4 z-10 shadow-lg overflow-y-auto">
-        <h1 className="text-2xl font-bold">⏳ Time Machine</h1>
-        
-        {/* 👇 补上你的输入框！ */}
-        <div>
-          <label className="block text-sm font-medium mb-1">输入任务</label>
-          <input
-            className="w-full border p-2 rounded"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="例如：查一下服务器故障..."
-          />
-        </div>
-
-        <button onClick={runAgent} disabled={isRunning || isForking} className="bg-blue-600 text-white py-2 rounded">
-          {isRunning ? '执行中...' : '▶ 启动全新任务'}
-        </button>
-
-        <hr className="my-2" />
-
-        <h2 className="font-bold text-lg">节点详情</h2>
-        {selectedEvent ? (
-          <div className="bg-gray-100 p-4 rounded text-sm space-y-3">
-            <p><strong>Node:</strong> {selectedEvent.node_name}</p>
-            <p><strong>原内容:</strong></p>
-            <p className="bg-white p-2 rounded border">{selectedEvent.content}</p>
-            
-            <div className="pt-3 border-t border-gray-300">
-              <label className="block text-fuchsia-600 font-bold mb-1">🔮 修改并创建分支 (Fork)</label>
-              <textarea
-                className="w-full border-fuchsia-300 border p-2 rounded text-xs h-20 mb-2"
-                value={forkContent}
-                onChange={(e) => setForkContent(e.target.value)}
-                placeholder="在这里注入干预信息..."
-              />
-              <button 
-                onClick={handleFork} disabled={isForking}
-                className="w-full bg-fuchsia-600 text-white py-1 rounded hover:bg-fuchsia-700 disabled:bg-gray-400"
-              >
-                {isForking ? '生成分支中...' : '🚀 从此刻分叉重跑'}
-              </button>
-            </div>
+    <div className="min-h-screen bg-canvas px-6 py-10 text-ink sm:px-8 lg:py-14">
+      <div className="mx-auto w-full max-w-5xl">
+        <header className="flex flex-wrap items-end justify-between gap-6 border-b border-rule pb-6">
+          <div>
+            <h1 className="text-[28px] font-semibold leading-none tracking-tight">
+              Time Machine
+            </h1>
+            <p className="mt-3 text-sm leading-6 text-ink-muted">
+              查看 Agent 的每一步执行，从任意一步重做。
+            </p>
           </div>
-        ) : (
-          <p className="text-gray-400 text-sm">点击图上的节点开始调试</p>
-        )}
-      </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="rounded-md border border-rule-strong bg-surface px-3.5 py-2 text-sm font-medium text-ink hover:border-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/25"
+            >
+              刷新列表
+            </button>
+            {demoEnabled && (
+              <button
+                type="button"
+                onClick={startDemo}
+                disabled={starting}
+                className="rounded-md bg-ink px-3.5 py-2 text-sm font-medium text-white hover:bg-ink/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/25 disabled:cursor-not-allowed disabled:bg-rule disabled:text-ink-muted"
+              >
+                {starting ? '正在创建…' : '运行示例'}
+              </button>
+            )}
+          </div>
+        </header>
 
-      <div className="flex-1 flex flex-col h-full relative">
-        <div className="flex-1">
-          <ReactFlow nodes={nodes} edges={edges} onNodeClick={onNodeClick} fitView>
-            <Background color="#ccc" gap={16} />
-            <Controls />
-          </ReactFlow>
-        </div>
-        
-        <div className="h-24 bg-white border-t p-6 flex flex-col justify-center z-10">
-          <input
-            type="range" min={0} max={allEvents.length} value={currentStep}
-            onChange={(e) => setCurrentStep(Number(e.target.value))}
-            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-fuchsia-600"
-          />
-        </div>
+        {error && (
+          <p
+            role="alert"
+            className="mt-6 border-l-2 border-red-700 pl-3 text-sm leading-6 text-red-800"
+          >
+            {error}
+          </p>
+        )}
+
+        <section aria-labelledby="runs-heading" className="mt-8">
+          <div className="flex items-baseline justify-between gap-4">
+            <h2 id="runs-heading" className="text-sm font-semibold">
+              运行记录
+            </h2>
+            {runs.length > 0 && (
+              <span className="font-mono text-[11px] text-ink-muted">
+                {runs.length}
+              </span>
+            )}
+          </div>
+
+          {runs.length === 0 ? (
+            <p className="mt-4 max-w-xl text-sm leading-6 text-ink-muted">
+              {demoEnabled
+                ? '还没有运行记录。点击“运行示例”开始。'
+                : '还没有运行记录。Agent 启动一次运行后会显示在这里。'}
+            </p>
+          ) : (
+            <ul className="mt-4 border-t border-rule">
+              {runs.map((run) => (
+                <li key={run.id} className="border-b border-rule">
+                  <Link
+                    href={`/runs/${run.id}`}
+                    className="group block py-5 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink/25"
+                  >
+                    <div className="flex items-start justify-between gap-6">
+                      <div className="min-w-0">
+                        <h3 className="truncate text-[15px] font-medium leading-6 group-hover:underline group-hover:underline-offset-4">
+                          {run.title}
+                        </h3>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-muted">
+                          <span>{run.agent_name}</span>
+                          <span aria-hidden="true">·</span>
+                          <time dateTime={new Date(run.created_at).toISOString()}>
+                            {new Date(run.created_at).toLocaleString()}
+                          </time>
+                          <span aria-hidden="true">·</span>
+                          <code className="break-all font-mono text-[11px]">
+                            {run.id}
+                          </code>
+                        </div>
+                        {run.parent_run_id && (
+                          <div className="mt-1 text-xs text-ink-muted">
+                            {run.kind === 'subagent' ? '子 Agent' : '分支'}自{' '}
+                            <code className="font-mono text-[11px]">
+                              {run.parent_run_id}
+                            </code>
+                            {run.fork_from_step
+                              ? `，从第 ${run.fork_from_step} 步开始`
+                              : ''}
+                          </div>
+                        )}
+                      </div>
+                      <StatusText status={run.status} />
+                    </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       </div>
     </div>
   );
